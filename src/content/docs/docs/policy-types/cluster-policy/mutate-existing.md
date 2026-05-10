@@ -5,63 +5,63 @@ sidebar:
   order: 5
 ---
 
-In addition to standard mutations applied during the AdmissionReview process, Kyverno supports mutating existing resources already present in the cluster. This feature, often called **background mutation**, allows for retroactive changes or cross-resource synchronization where a change in one resource triggers a mutation in another.
+In addition to standard mutations, Kyverno also supports mutation on existing resources with `patchStrategicMerge` and `patchesJson6902`. Unlike regular mutate policies that are applied through the AdmissionReview process, mutate existing policies are applied in the background by the background controller, which updates existing resources in the cluster.
 
-## Overview
+These "mutate existing" policies, like traditional mutate policies, are still triggered via the AdmissionReview process but apply to existing resources. This decoupling also allows triggering on one resource and mutating a different one. They may also optionally be configured to apply when the policy itself is updated.
 
-Unlike standard mutate rules, "mutate existing" rules are applied asynchronously by the Kyverno background controller. This decoupling provides several unique capabilities:
+This has two important implications:
 
-1.  **Cross-Resource Mutation**: Trigger a mutation on a `Secret` when a `ConfigMap` is updated.
-2.  **Retroactive Application**: Apply new policies to resources that were created before the policy existed.
-3.  **Policy-Driven Updates**: Optionally trigger mutations on all matching resources when the policy itself is created or updated.
+1. Mutation for existing resources is an asynchronous process. This means there will be a variable amount of delay between the trigger being observed and the existing resource being mutated.
+2. Custom permissions are almost always required. Because these mutations occur on existing resources and not on an AdmissionReview object that does not yet exist, Kyverno may need additional permissions which it does not have by default. See [customizing permissions](/docs/installation/customization#customizing-permissions) for how to grant additional permission to the Kyverno background controller's ServiceAccount. Kyverno performs these permission checks when a mutate existing policy is installed. Missing or incorrect permissions will result in failure to create the policy.
 
-### Key Implications
+## Trigger And Target Resources
 
-- **Asynchronous Processing**: There is a variable delay between the trigger event and the actual mutation of the target resource.
-- **Permissions Management**: Since these mutations occur in the background, the Kyverno background controller requires explicit RBAC permissions for the target resources.
+To define a mutate existing policy, trigger resources need to be specified in the `match` block. The target resources, or the resources targeted for mutation, are specified in each mutate rule under `mutate.targets`.
 
-## Triggers
+Mutate existing rules differ from standard mutate rules when these targets are defined. All target resources within a single rule must share the same definition schema. For example, a mutate existing rule fails if this rule mutates both `Pod` and `Deployment` as they do not share the same OpenAPI V3 schema except for `metadata`.
 
-A background mutation is initiated in three ways:
-
-1.  **Admission Events**: When a resource matching the rule's `match` block is created or updated.
-2.  **Policy Events**: When the policy is created or updated (if `mutateExistingOnPolicyUpdate` is set to `true`).
-3.  **Background Scanning**: By default, Kyverno performs a "force reconciliation" every hour to ensure all resources comply with the latest policies.
-
-## Targets
-
-The `mutate.targets` field defines which resources should be modified. This is separate from the `match` block, which defines what _triggers_ the rule.
-
-```yaml
-mutate:
-  targets:
-    - apiVersion: v1
-      kind: Secret
-      name: my-secret
-      namespace: '{{ request.namespace }}'
-```
-
-### Selection Methods
-
-- **By Name**: Specify the exact `name` and `namespace`.
-- **By Selector**: Use a label selector to match multiple resources.
-- **Wildcards**: Omitting the `name` field implies a wildcard (`*`), targeting all resources of that kind in the specified namespace.
+Because the `match` and `mutate.targets[]` stanzas have two separate scopes, when wishing to match on and mutate the same kind of resources any exclusionary conditions must be placed in the correct scope. Match filter criteria do not implicitly function as the input filter for target selection. For example, wishing to match on and mutate existing Ingress resources which have the annotation `corp.org/facing=internal` should at least have the annotation as a selection criteria in the targets section and may use either anchors or preconditions as described further below. Placing this annotation in the `match` clause will only result in Kyverno triggering upon those resources and not necessarily mutating them.
 
 :::caution[Note]
-All target resources within a single rule must share the same OpenAPI V3 schema (except `metadata`). Mutating both a `Pod` and a `Deployment` in the same rule will fail.
+Mutation of existing Pods is limited to mutable fields only. See the Kubernetes [documentation](https://kubernetes.io/docs/concepts/workloads/pods/#pod-update-and-replacement) for more details.
 :::
 
-## Permissions
+This policy, which matches when the trigger resource named `dictionary-1` in the `staging` Namespace changes, writes a label `foo=bar` to the target resource named `secret-1` also in the `staging` Namespace.
 
-Kyverno requires additional permissions to modify existing resources. By default, it does not have `update` permissions for all resource types.
-
-Prior to installing a mutate-existing rule, you must grant the Kyverno background controller's ServiceAccount the necessary RBAC permissions. Use the [customizing permissions](/docs/installation/customization#customizing-permissions) guide for details.
-
-Kyverno validates these permissions when the policy is installed. If permissions are missing, policy creation will fail.
+```yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: mutate-existing-secret
+spec:
+  rules:
+    - name: mutate-secret-on-configmap-event
+      match:
+        any:
+          - resources:
+              kinds:
+                - ConfigMap
+              names:
+                - dictionary-1
+              namespaces:
+                - staging
+      mutate:
+        targets:
+          - apiVersion: v1
+            kind: Secret
+            name: secret-1
+            namespace: '{{ request.object.metadata.namespace }}'
+        patchStrategicMerge:
+          metadata:
+            labels:
+              foo: bar
+```
 
 ## Policy Update Behavior
 
-Use the `mutateExistingOnPolicyUpdate` attribute to control whether the policy should be applied to existing resources immediately upon policy creation or modification.
+By default, the above policy will not be applied when it is installed. This behavior can be configured via the `mutateExistingOnPolicyUpdate` attribute. If you set `mutateExistingOnPolicyUpdate` to `true`, Kyverno will mutate the existing secret on policy `CREATE` and `UPDATE` AdmissionReview events.
+
+When `mutateExistingOnPolicyUpdate` is specified as `true`, `mutate.targets` must be specified.
 
 ```yaml
 apiVersion: kyverno.io/v1
@@ -82,66 +82,63 @@ spec:
                 - staging
       mutate:
         mutateExistingOnPolicyUpdate: true
+        # ...
         targets:
           - apiVersion: v1
             kind: Secret
             name: secret-1
             namespace: '{{ request.object.metadata.namespace }}'
+        # ...
+```
+
+:::caution[Note]
+Installation of a mutate existing policy affects the `ValidatingWebhookConfiguration` Kyverno manages as opposed to traditional mutate rules affecting the `MutatingWebhookConfiguration`.
+:::
+
+## Selecting Targets
+
+When defining a list of `targets[]`, the fields `name` and `namespace` are not strictly required but encouraged. If omitted, it implies a wildcard (`"*"`) for the omitted field which can have unintended impact on other resources.
+
+Target resources can also be selected using label selectors. The below policy example shows a policy that matches `ConfigMaps` with a label `should-match=yes` on `Secret` events.
+
+```yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: mutate-existing-configmap
+spec:
+  rules:
+    - name: mutate-configmap-on-secret-event
+      match:
+        any:
+          - resources:
+              kinds:
+                - Secret
+      mutate:
+        targets:
+          - apiVersion: v1
+            kind: ConfigMap
+            selector:
+              matchLabels:
+                should-match: 'yes'
         patchStrategicMerge:
           metadata:
             labels:
               foo: bar
 ```
 
-If set to `true`, Kyverno will generate `UpdateRequests` for all matching targets as soon as the policy is admitted.
+In order to more precisely control the target resources, mutate existing rules support both [context variables](/docs/policy-types/cluster-policy/external-data-sources) and [preconditions](/docs/policy-types/cluster-policy/preconditions). Preconditions which occur inside the `targets[]` array must use the target prefix as described [below](#variables-referencing-target-resources).
 
-## Examples
-
-### Synchronizing Labels
-
-This policy updates a `Secret` whenever a specific `ConfigMap` is changed.
-
-```yaml
-apiVersion: kyverno.io/v1
-kind: ClusterPolicy
-metadata:
-  name: sync-secret-labels
-spec:
-  rules:
-    - name: sync-labels
-      match:
-        any:
-          - resources:
-              kinds:
-                - ConfigMap
-              names:
-                - dictionary-1
-              namespaces:
-                - staging
-      mutate:
-        targets:
-          - apiVersion: v1
-            kind: Secret
-            name: secret-1
-            namespace: '{{ request.namespace }}'
-        patchStrategicMerge:
-          metadata:
-            labels:
-              sync-status: updated
-```
-
-### Restarting Deployments on Secret Change
-
-A common use case is to "roll" a Deployment when its configuration Secret changes.
+This sample below illustrates how to combine preconditions and conditional anchors within `targets[]` to precisely select the desired existing resources for mutation. This policy restarts existing Deployments if they are consuming a Secret that has been updated, has the assigned label `kyverno.io/watch: "true"`, and has a name beginning with `testing-`.
 
 ```yaml
 apiVersion: kyverno.io/v2beta1
 kind: ClusterPolicy
 metadata:
-  name: restart-deployment-on-secret-change
+  name: refresh-env-var-in-pods
 spec:
   rules:
-    - name: refresh-env
+    - name: refresh-from-secret-env
       match:
         any:
           - resources:
@@ -153,6 +150,7 @@ spec:
               operations:
                 - UPDATE
       mutate:
+        mutateExistingOnPolicyUpdate: false
         targets:
           - apiVersion: apps/v1
             kind: Deployment
@@ -161,49 +159,198 @@ spec:
               all:
                 - key: '{{target.metadata.name}}'
                   operator: Equals
-                  value: 'testing-*'
+                  value: testing-*
         patchStrategicMerge:
           spec:
             template:
               metadata:
                 annotations:
-                  kyverno.io/last-updated: '{{ time_now() }}'
+                  corp.org/random: "{{ random('[0-9a-z]{8}') }}"
+              spec:
+                containers:
+                  - env:
+                      - valueFrom:
+                          secretKeyRef:
+                            <(name): '{{ request.object.metadata.name }}'
 ```
 
-## Troubleshooting
+:::caution[Note]
+The targets matched by a mutate existing rule are not subject to Kyverno's [resource filters](/docs/installation/customization#resource-filters). Always develop and test rules in a sandboxed cluster to ensure the scope is correctly confined.
+:::
 
-### UpdateRequests
+## Reconciliation And DELETE Operations
 
-Kyverno uses a Custom Resource called `UpdateRequest` (UR) to manage background tasks. If a mutation fails, check the UR status:
+Mutate existing rules are force reconciled every hour by default regardless of the `mutateExistingOnPolicyUpdate` value. The reconciliation interval can be customized through use of the environment variable `BACKGROUND_SCAN_INTERVAL` set on the background controller.
 
-```bash
-kubectl get ur -n kyverno
+Starting from Kyverno `v1.11.2`, mutate existing rules that trigger on deletion of a resource will be skipped unless explicitly specified that the `DELETE` operation should match.
+
+For example, the following policy should add a label to a ConfigMap when a Deployment is created or updated.
+
+```yaml
+apiVersion: kyverno.io/v1
+kind: Policy
+metadata:
+  name: mutate-configmap-on-undefined-deployment-operation
+spec:
+  background: false
+  rules:
+    - name: mutate-configmap-on-undefined-deployment-operation
+      match:
+        all:
+          - resources:
+              kinds:
+                - Deployment
+      mutate:
+        targets:
+          - apiVersion: v1
+            kind: ConfigMap
+            name: example
+            namespace: example
+        patchesJson6902: |-
+          - path: "/metadata/labels/modified-by-kyverno"
+            op: add
+            value: "true"
 ```
 
-To see the detailed error message:
+To have it also run the mutation when the Deployment is deleted, the policy should be modified as such.
 
-```bash
-kubectl describe ur <ur-name> -n kyverno
+```yaml
+apiVersion: kyverno.io/v1
+kind: Policy
+metadata:
+  name: mutate-configmap-on-undefined-deployment-operation
+spec:
+  background: false
+  rules:
+    - name: mutate-configmap-on-undefined-deployment-operation
+      match:
+        all:
+          - resources:
+              kinds:
+                - Deployment
+              operations:
+                # add other operations if needed
+                - DELETE
+      mutate:
+        targets:
+          - apiVersion: v1
+            kind: ConfigMap
+            name: example
+            namespace: example
+        patchesJson6902: |-
+          - path: "/metadata/labels/modified-by-kyverno"
+            op: add
+            value: "true"
 ```
 
-Common error states:
+## Variables Referencing Target Resources
 
-- **Failed**: Typically indicates missing RBAC permissions or a malformed patch.
-- **Pending**: The request is queued for processing.
+To reference data in target resources, you can define the variable `target` followed by the path to the desired attribute. For example, using `target.metadata.labels.env` references the label `env` in the target resource.
 
-### Success Events
+This policy copies the ConfigMaps' value `target.data.key` to their label with the key `env`.
 
-Once a mutation is successful, Kyverno can emit an event on the target resource (if not disabled in configuration):
-
-```bash
-kubectl describe <resource-kind> <resource-name>
+```yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: sync-cms
+spec:
+  rules:
+    - name: concat-cm
+      match:
+        any:
+          - resources:
+              kinds:
+                - ConfigMap
+              names:
+                - cmone
+              namespaces:
+                - foo
+      mutate:
+        mutateExistingOnPolicyUpdate: false
+        targets:
+          - apiVersion: v1
+            kind: ConfigMap
+            name: cmtwo
+            namespace: bar
+          - apiVersion: v1
+            kind: ConfigMap
+            name: cmthree
+            namespace: bar
+        patchesJson6902: |-
+          - op: add
+            path: "/metadata/labels/env"
+            value: "{{ target.data.key }}"
 ```
 
-Look for a `Normal` event with the reason `PolicyApplied` from the `kyverno-mutate` source.
+The `{{ @ }}` special variable is added to reference the in-line value of the target resource.
 
-## Best Practices
+This policy adds the value of `keyone` from the trigger ConfigMap named `cmone` in the `foo` Namespace as the prefix to target ConfigMaps in their data with `keynew`.
 
-- **Consolidate Rules**: If you need to mutate the same resource multiple times, combine them into a single rule to reduce the number of `UpdateRequests`.
-- **Use Preconditions**: Use `preconditions` within the `targets` block to avoid unnecessary mutations on resources that already comply.
-- **Sandbox Testing**: Always test background policies in a staging environment, as they can potentially modify many resources at once.
-- **Resource Filters**: Note that targets are **not** subject to Kyverno's default [resource filters](/docs/installation/customization#resource-filters).
+```yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: sync-cms
+spec:
+  rules:
+    - name: concat-cm
+      match:
+        any:
+          - resources:
+              kinds:
+                - ConfigMap
+              names:
+                - cmone
+              namespaces:
+                - foo
+      mutate:
+        mutateExistingOnPolicyUpdate: false
+        targets:
+          - apiVersion: v1
+            kind: ConfigMap
+            name: cmtwo
+            namespace: bar
+          - apiVersion: v1
+            kind: ConfigMap
+            name: cmthree
+            namespace: bar
+        patchStrategicMerge:
+          data:
+            keynew: '{{request.object.data.keyone}}-{{@}}'
+```
+
+## Events And Troubleshooting
+
+Once a mutate existing policy is applied successfully, an event can be emitted if `omitEvents` allows it. By default, Kyverno omits success and skipped events.
+
+```sh
+$ kubectl describe deploy foobar
+...
+Events:
+  Type     Reason             Age                From                   Message
+  ----     ------             ----               ----                   -------
+  Normal   PolicyApplied      29s (x2 over 31s)  kyverno-mutate         policy add-sec/add-sec-rule applied
+```
+
+To troubleshoot policy application failure, inspect the `UpdateRequest` Custom Resource to get details. Successful `UpdateRequests` may be automatically cleaned up by Kyverno.
+
+For example, if the corresponding permission is not granted to Kyverno, you should see a value of `Failed` in the `updaterequest.status` field, however a permission check is performed when a policy is installed.
+
+```sh
+$ kubectl get ur -n kyverno
+NAME       POLICY    RULETYPE   RESOURCEKIND   RESOURCENAME   RESOURCENAMESPACE   STATUS   AGE
+ur-swsdg   add-sec   mutate     Deployment     foobar         default             Failed   84s
+
+$ kubectl describe ur ur-swsdg -n kyverno
+Name:         ur-swsdg
+Namespace:    kyverno
+...
+Status:
+  Message:  deployments.apps "foobar" is forbidden: User "system:serviceaccount:kyverno:kyverno-service-account" cannot update resource "deployments" in API group "apps" in the namespace "default"
+  State:    Failed
+```
+
+## Mutate Existing Tips
+
+Combine multiple mutate existing rules into a single rule when they mutate the same resource. When these rules are combined, only a single mutation happens which is quicker and more efficient. Otherwise, by using separate rules, multiple UpdateRequests may be created as Kyverno attempts to reconcile changes from both rules simultaneously. This can take longer, require more processing resources, and in some extreme instances can fail.
